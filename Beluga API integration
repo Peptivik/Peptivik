@@ -1,0 +1,515 @@
+"""
+Beluga Health Service Layer
+High-level async methods for every supported Beluga API operation.
+All payloads are validated via Pydantic before dispatch.
+"""
+from __future__ import annotations
+import base64
+import uuid
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from .beluga_client import BelugaClient
+from .exceptions import BelugaVisitError
+from .models import (
+    CreateVisitVerifiedRequest,
+    CreateVisitUnverifiedRequest,
+    SubmitPhotosRequest,
+    SubmitPDFRequest,
+    SubmitLabsVerifiedRequest,
+    SubmitLabsUnverifiedRequest,
+    SendPatientMessageRequest,
+    SendCSMessageRequest,
+    UpdateVisitRequest,
+    AutoTitrationRequest,
+    WeightlossCheckinRequest,
+)
+
+
+def _new_id() -> str:
+    """Generate a unique visit / master ID."""
+    return str(uuid.uuid4())
+
+
+def _build_qa(questions: dict[str, str]) -> dict[str, str]:
+    """
+    Convert a plain dict of {question_text: answer_text} into
+    Beluga's flat Q1/A1 ... QN/AN format.
+
+    For multiple-choice questions, encode choices in the question text:
+      "Which symptoms? POSSIBLE ANSWERS: nausea; fatigue; headache"
+    and semicolon-join multiple answers in the value.
+    """
+    qa: dict[str, str] = {}
+    for i, (q, a) in enumerate(questions.items(), start=1):
+        qa[f"Q{i}"] = q
+        qa[f"A{i}"] = a
+    return qa
+
+
+def _raise_if_status_error(data: dict) -> None:
+    """Raise BelugaVisitError for non-success string status codes."""
+    status = data.get("status")
+    info = data.get("info", "")
+    non_errors = {"NEW_RX_SENT", "VISIT_DATA_UPDATED"}
+    if isinstance(status, str) and status not in non_errors:
+        raise BelugaVisitError(status=status, info=info, payload=data)
+
+
+def _encode_image(image_path: str | Path, max_width: int = 1000) -> str:
+    """
+    Resize image to max_width px and return base64 string (no MIME prefix).
+    Requires Pillow: pip install Pillow
+    """
+    try:
+        from PIL import Image as PILImage
+    except ImportError:
+        raise ImportError("Pillow is required for image encoding: pip install Pillow")
+
+    img = PILImage.open(image_path).convert("RGB")
+    if img.width > max_width:
+        ratio = max_width / img.width
+        img = img.resize((max_width, int(img.height * ratio)))
+
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+class BelugaService:
+    """
+    High-level interface to the Beluga Health API.
+
+    Usage:
+        async with BelugaService(api_key="...", environment="staging") as svc:
+            result = await svc.create_visit_verified(...)
+    """
+
+    def __init__(self, api_key: str | None = None, environment: str = "staging"):
+        self._client = BelugaClient(api_key=api_key, environment=environment)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        await self._client.close()
+
+    # -----------------------------------------------------------------------
+    # VISIT CREATION
+    # -----------------------------------------------------------------------
+
+    async def create_visit_verified(
+        self,
+        *,
+        form_data: dict,
+        patient_preference: list[dict],
+        patient_verified: bool = True,
+        verification_id: str,
+        pharmacy_id: str,
+        company: str,
+        visit_type: str,
+        custom_questions: dict[str, str] | None = None,
+        visit_id: str | None = None,
+    ) -> dict:
+        """
+        Create a visit where the client has already verified the patient's identity.
+        No photo upload required.
+
+        Args:
+            form_data: Patient demographics dict (firstName, lastName, dob, etc.)
+            patient_preference: List of medication preference dicts.
+            verification_id: ID returned by your identity verification provider.
+            pharmacy_id: Beluga pharmacy ID.
+            company: Your company identifier.
+            visit_type: One of weightloss / weightlossfollowup / ED / PE / hairloss.
+            custom_questions: Optional {question_text: answer_text} dict for intake Q&A.
+            visit_id: Optional unique ID; auto-generated if not provided.
+        """
+        vid = visit_id or _new_id()
+        form_obj_data = {
+            **form_data,
+            "consentsSigned": True,
+            "patientPreference": patient_preference,
+        }
+        if custom_questions:
+            form_obj_data.update(_build_qa(custom_questions))
+
+        req = CreateVisitVerifiedRequest(
+            formObj=form_obj_data,
+            patientVerified=True,
+            verificationId=verification_id,
+            pharmacyId=pharmacy_id,
+            visitId=vid,
+            company=company,
+            visitType=visit_type,
+        )
+        payload = req.model_dump(exclude_none=True)
+        # Merge flat QA back into formObj
+        if custom_questions:
+            payload["formObj"].update(_build_qa(custom_questions))
+
+        return await self._client.post("/visit/externalCreate", payload)
+
+    async def create_visit_unverified(
+        self,
+        *,
+        form_data: dict,
+        patient_preference: list[dict],
+        pharmacy_id: str,
+        company: str,
+        visit_type: str,
+        custom_questions: dict[str, str] | None = None,
+        master_id: str | None = None,
+    ) -> dict:
+        """
+        Create a visit where Beluga handles identity verification via photo ID.
+        After calling this, submit photos via submit_patient_photos().
+
+        Returns: {masterId, visitId} — store both; visitId is needed for photo upload.
+        """
+        mid = master_id or _new_id()
+        form_obj_data = {
+            **form_data,
+            "consentsSigned": True,
+            "patientPreference": patient_preference,
+        }
+        if custom_questions:
+            form_obj_data.update(_build_qa(custom_questions))
+
+        req = CreateVisitUnverifiedRequest(
+            formObj=form_obj_data,
+            pharmacyId=pharmacy_id,
+            masterId=mid,
+            company=company,
+            visitType=visit_type,
+        )
+        payload = req.model_dump(exclude_none=True)
+        if custom_questions:
+            payload["formObj"].update(_build_qa(custom_questions))
+
+        return await self._client.post("/visit/externalCreate", payload)
+
+    # -----------------------------------------------------------------------
+    # PHOTO / PDF SUBMISSION
+    # -----------------------------------------------------------------------
+
+    async def submit_patient_photos(
+        self,
+        *,
+        visit_id: str,
+        image_paths: list[str | Path],
+    ) -> dict:
+        """
+        Upload patient ID photos (and any other images) associated with a visit.
+        Images are auto-resized to ≤1000px width and encoded as JPEG base64.
+
+        Args:
+            visit_id: The visitId from the visit creation response.
+            image_paths: List of local file paths to JPEG/PNG images.
+        """
+        images = [
+            {"mime": "image/jpeg", "data": _encode_image(p)}
+            for p in image_paths
+        ]
+        req = SubmitPhotosRequest(visitId=visit_id, images=images)
+        return await self._client.post("/visit/externalImages", req.model_dump())
+
+    async def submit_patient_photos_b64(
+        self,
+        *,
+        visit_id: str,
+        images_b64: list[str],
+    ) -> dict:
+        """
+        Upload pre-encoded base64 JPEG images. Use this when images are
+        already encoded upstream (e.g. from a browser FileReader).
+        """
+        req = SubmitPhotosRequest(
+            visitId=visit_id,
+            images=[{"mime": "image/jpeg", "data": d} for d in images_b64],
+        )
+        return await self._client.post("/visit/externalImages", req.model_dump())
+
+    async def submit_pdf(
+        self,
+        *,
+        visit_id: str,
+        pdf_path: str | Path,
+    ) -> dict:
+        """Upload a PDF associated with a visit (base64 encoded)."""
+        data = base64.b64encode(Path(pdf_path).read_bytes()).decode()
+        req = SubmitPDFRequest(
+            visitId=visit_id,
+            image={"mime": "application/pdf", "data": data},
+        )
+        return await self._client.post("/visit/externalPDF", req.model_dump())
+
+    # -----------------------------------------------------------------------
+    # LAB RESULTS
+    # -----------------------------------------------------------------------
+
+    async def submit_labs_verified(
+        self,
+        *,
+        form_data: dict,
+        test_to_treat: bool,
+        results: list[dict],
+        patient_preference: list[dict] | None = None,
+        verification_id: str,
+        pharmacy_id: str,
+        company: str,
+        visit_type: str,
+        master_id: str | None = None,
+        custom_questions: dict[str, str] | None = None,
+    ) -> dict:
+        """Submit lab results with client-side identity verification."""
+        mid = master_id or _new_id()
+        form_obj_data = {
+            **form_data,
+            "consentsSigned": True,
+            "testToTreat": test_to_treat,
+            "results": results,
+        }
+        if test_to_treat and patient_preference:
+            form_obj_data["patientPreference"] = patient_preference
+        if custom_questions:
+            form_obj_data.update(_build_qa(custom_questions))
+
+        req = SubmitLabsVerifiedRequest(
+            formObj=form_obj_data,
+            patientVerified=True,
+            verificationId=verification_id,
+            pharmacyId=pharmacy_id,
+            masterId=mid,
+            company=company,
+            visitType=visit_type,
+        )
+        return await self._client.post("/visit/externalLabCreate", req.model_dump(exclude_none=True))
+
+    async def submit_labs_unverified(
+        self,
+        *,
+        form_data: dict,
+        test_to_treat: bool,
+        results: list[dict],
+        patient_preference: list[dict] | None = None,
+        pharmacy_id: str,
+        company: str,
+        visit_type: str,
+        master_id: str | None = None,
+        custom_questions: dict[str, str] | None = None,
+    ) -> dict:
+        """Submit lab results — Beluga handles identity verification via photo."""
+        mid = master_id or _new_id()
+        form_obj_data = {
+            **form_data,
+            "consentsSigned": True,
+            "testToTreat": test_to_treat,
+            "results": results,
+        }
+        if test_to_treat and patient_preference:
+            form_obj_data["patientPreference"] = patient_preference
+        if custom_questions:
+            form_obj_data.update(_build_qa(custom_questions))
+
+        req = SubmitLabsUnverifiedRequest(
+            formObj=form_obj_data,
+            pharmacyId=pharmacy_id,
+            masterId=mid,
+            company=company,
+            visitType=visit_type,
+        )
+        return await self._client.post("/visit/externalLabCreate", req.model_dump(exclude_none=True))
+
+    # -----------------------------------------------------------------------
+    # CHAT
+    # -----------------------------------------------------------------------
+
+    async def send_patient_message(
+        self,
+        *,
+        master_id: str,
+        first_name: str,
+        last_name: str,
+        content: str,
+        is_media: bool = False,
+    ) -> dict:
+        """Forward a patient's chat message to Beluga."""
+        req = SendPatientMessageRequest(
+            firstName=first_name,
+            lastName=last_name,
+            content=content,
+            isMedia=is_media,
+            masterId=master_id,
+        )
+        return await self._client.post("/chat/externalPatientMessage", req.model_dump())
+
+    async def send_patient_image_message(
+        self,
+        *,
+        master_id: str,
+        first_name: str,
+        last_name: str,
+        image_path: str | Path,
+    ) -> dict:
+        """Forward a patient's image message to Beluga (auto-encodes)."""
+        encoded = _encode_image(image_path)
+        return await self.send_patient_message(
+            master_id=master_id,
+            first_name=first_name,
+            last_name=last_name,
+            content=encoded,
+            is_media=True,
+        )
+
+    async def send_cs_message(
+        self,
+        *,
+        master_id: str,
+        content: str,
+    ) -> dict:
+        """Send a customer service message from your CS team to Beluga admin."""
+        req = SendCSMessageRequest(content=content, masterId=master_id)
+        return await self._client.post("/chat/externalCSMessage", req.model_dump())
+
+    # -----------------------------------------------------------------------
+    # UPDATE VISIT / RESEND PRESCRIPTION
+    # -----------------------------------------------------------------------
+
+    async def update_visit(
+        self,
+        *,
+        master_id: str,
+        patient_preference: list[dict],
+        pharmacy_id: str,
+        api_key: str,
+    ) -> dict:
+        """
+        Update visit preferences and/or resend a prescription.
+        Returns status string: NEW_RX_SENT or VISIT_DATA_UPDATED.
+        Raises BelugaVisitError for all other status codes.
+        """
+        req = UpdateVisitRequest(
+            patientPreference=patient_preference,
+            pharmacyId=pharmacy_id,
+            masterId=master_id,
+            apiKey=api_key,
+        )
+        data = await self._client.post("/visit/externalUpdate", req.model_dump())
+        _raise_if_status_error(data)
+        return data
+
+    # -----------------------------------------------------------------------
+    # AUTO TITRATION
+    # -----------------------------------------------------------------------
+
+    async def send_auto_titration(
+        self,
+        *,
+        master_id: str,
+        preference: dict,
+        pharmacy_id: str,
+    ) -> dict:
+        """
+        Send the next titration prescription for a weight loss patient.
+        preference must be a single PatientPreferenceItem dict.
+        """
+        req = AutoTitrationRequest(
+            patientPreference=[preference],
+            pharmacyId=pharmacy_id,
+            masterId=master_id,
+        )
+        data = await self._client.post("/visit/externalAutoRx", req.model_dump())
+        _raise_if_status_error(data)
+        return data
+
+    # -----------------------------------------------------------------------
+    # WEIGHTLOSS CHECK-IN
+    # -----------------------------------------------------------------------
+
+    async def create_weightloss_checkin(
+        self,
+        *,
+        form_data: dict,
+        titration: str,
+        bmi: str,
+        pharmacy_id: str,
+        master_id: str,
+        company: str,
+        visit_type: str = "weightloss",
+        custom_questions: dict[str, str] | None = None,
+    ) -> dict:
+        """
+        Submit a weightloss check-in visit.
+
+        If the response info indicates a follow-up is needed
+        ("Patient needs to submit a followup visit"), that is surfaced
+        in the returned dict — caller should handle accordingly.
+        """
+        form_obj_data = {
+            **form_data,
+            "consentsSigned": True,
+            "titration": titration,
+            "BMI": bmi,
+        }
+        if custom_questions:
+            form_obj_data.update(_build_qa(custom_questions))
+
+        req = WeightlossCheckinRequest(
+            formObj=form_obj_data,
+            pharmacyId=pharmacy_id,
+            masterId=master_id,
+            company=company,
+            visitType=visit_type,
+        )
+        return await self._client.post("/visit/externalCreate", req.model_dump(exclude_none=True))
+
+    # -----------------------------------------------------------------------
+    # GET ENDPOINTS
+    # -----------------------------------------------------------------------
+
+    async def get_visit(self, master_id: str) -> dict:
+        """Fetch full visit data by masterId."""
+        return await self._client.get(f"/visit/externalFetch/{master_id}")
+
+    async def get_patient(self, phone: str) -> dict:
+        """
+        Fetch patient data by phone number.
+        Phone must be 10 digits, no punctuation.
+        """
+        if not phone.isdigit() or len(phone) != 10:
+            raise ValueError("phone must be exactly 10 digits")
+        return await self._client.get(f"/patient/externalFetch/{phone}")
+
+    async def update_patient_name(
+        self,
+        *,
+        master_id: str,
+        first_name: str,
+        last_name: str,
+    ) -> dict:
+        """Update the patient's name in the Beluga system."""
+        payload = {
+            "masterId": master_id,
+            "firstName": first_name[:100],
+            "lastName": last_name[:100],
+        }
+        return await self._client.post("/patient/externalNameUpdate", payload)
+
+    async def search_pharmacies(
+        self,
+        *,
+        name: str,
+        zip_code: str,
+        city: str | None = None,
+        state: str | None = None,
+    ) -> list[dict]:
+        """Search for retail pharmacies. zip_code is required."""
+        payload: dict[str, str] = {"name": name, "zip": zip_code}
+        if city:
+            payload["city"] = city
+        if state:
+            payload["state"] = state
+        data = await self._client.post("/pharmacy/externalSearch", payload)
+        return data.get("data", [])
